@@ -1,0 +1,191 @@
+# Fork build pipeline:
+#   build    -- cross-compile the clickhouse binary for x86_64 AND aarch64 (matrix),
+#               both on the x86 runner, in the official binary-builder image.
+#   release  -- build ONE multi-arch (amd64+arm64) image into an ephemeral local
+#               registry, smoke it (full JWT on amd64, boot check on arm64 via QEMU),
+#               and copy it to GHCR (tagged by commit SHA) ONLY if the smoke passes.
+#               Nothing reaches GHCR until the exact image under test is green.
+
+name: Fork Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: CMake build type
+        type: choice
+        options: [None, RelWithDebInfo, Debug]
+        default: None
+  push:
+    branches:
+      - fork-main
+      - 'v*-jwt.*'
+
+jobs:
+  build:
+    # Both arches cross-compile on the x86 runner: the binary-builder image ships the
+    # aarch64 sysroot and toolchain-aarch64.cmake.
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: Large_X64_75GB
+    timeout-minutes: 350
+    container:
+      image: clickhouse/binary-builder
+    env:
+      ARCH: ${{ matrix.arch }}
+      BUILD_TYPE: ${{ github.event.inputs.build_type || 'None' }}
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 20G
+
+    steps:
+      - name: Free up disk space
+        run: |
+          df -h / || true
+          rm -rf /opt/hostedtoolcache /usr/share/dotnet /usr/local/lib/android 2>/dev/null || true
+          df -h / || true
+
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Restore sccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.SCCACHE_DIR }}
+          key: sccache-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: |
+            sccache-${{ matrix.arch }}-
+
+      - name: Ensure NASM and Yasm (release lines still configure isa-l and libhdfs3, both dropped from master)
+        run: |
+          need=""
+          command -v nasm >/dev/null || need="$need nasm"
+          command -v yasm >/dev/null || need="$need yasm"
+          [ -z "$need" ] || { apt-get update && apt-get install -y $need; }
+
+      - name: Configure
+        run: |
+          mkdir -p "$SCCACHE_DIR"
+          sccache --zero-stats || true
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/linux/toolchain-${ARCH}.cmake" \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCOMPILER_CACHE=sccache \
+            -DENABLE_TESTS=0 \
+            -DBUILD_STRIPPED_BINARY=1 \
+            -DENABLE_CLICKHOUSE_SELF_EXTRACTING=1 \
+            -DENABLE_THINLTO=0
+
+      - name: Build clickhouse
+        run: ninja -C build clickhouse
+
+      - name: sccache stats
+        if: always()
+        run: sccache --show-stats || true
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: clickhouse-${{ matrix.arch }}
+          path: build/programs/clickhouse
+          if-no-files-found: error
+          retention-days: 14
+
+  # Build once, test the exact bytes, publish only on success.
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    services:
+      registry:
+        image: registry:2
+        ports:
+          - 5000:5000
+
+    steps:
+      - name: Checkout (docker context only)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: docker/fork
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve image + base tags
+        run: |
+          ref="${GITHUB_REF#refs/heads/}"; ref="${ref#refs/tags/}"   # branch or tag name
+          if [[ "$ref" == v*-jwt.* ]]; then
+            tag="${ref#v}"                      # release: 26.11.1.6-jwt.1
+            base="${tag%-jwt.*}"                # matching upstream base image: 26.11.1.6
+          else
+            tag="${GITHUB_SHA}"                 # fork-main dev build
+            base="latest"
+          fi
+          echo "STAGING=localhost:5000/clickhouse-server:${tag}" >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${{ github.repository_owner }}/clickhouse-server:${tag}" >> "$GITHUB_ENV"
+          echo "BASE_TAG=${base}" >> "$GITHUB_ENV"
+          echo "resolved: image tag=${tag}  base image=${base}"
+
+      - name: Download amd64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: clickhouse-x86_64
+          path: /tmp/amd64
+
+      - name: Download arm64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: clickhouse-aarch64
+          path: /tmp/arm64
+
+      - name: Stage per-arch binaries into the build context
+        run: |
+          install -m 0755 /tmp/amd64/clickhouse docker/fork/clickhouse-amd64
+          install -m 0755 /tmp/arm64/clickhouse docker/fork/clickhouse-arm64
+
+      - name: Set up QEMU (arm64 emulation for the build + boot check)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Buildx (host network, to reach the local registry)
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: network=host
+
+      - name: Build multi-arch image into the LOCAL registry
+        uses: docker/build-push-action@v6
+        with:
+          context: docker/fork
+          file: docker/fork/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: BASE_TAG=${{ env.BASE_TAG }}
+          provenance: false
+          push: true
+          tags: ${{ env.STAGING }}
+
+      - name: Install signing deps
+        run: pip install pyjwt cryptography
+
+      - name: JWT smoke (amd64, native) -- gates the push
+        working-directory: docker/fork/smoke
+        env:
+          FORK_IMAGE: ${{ env.STAGING }}
+        run: bash run.sh
+
+      - name: ARM64 boot check (QEMU) -- gates the push
+        run: docker run --rm --platform linux/arm64 "${STAGING}" clickhouse-server --version
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Promote to GHCR (only reached if the smoke passed)
+        run: docker buildx imagetools create --tag "${IMAGE}" "${STAGING}"
