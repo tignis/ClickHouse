@@ -1,0 +1,19 @@
+<clickhouse>
+    <!-- Isolated smoke-test config: trusts the smoke key (jwks.json, mounted beside
+         this file) and provisions a user from each validated bearer token. -->
+    <token_processors>
+        <smoke_idp>
+            <type>jwt_static_jwks</type>
+            <static_jwks_file>/etc/clickhouse-server/config.d/jwks.json</static_jwks_file>
+            <expected_issuer>https://smoke.example.com/</expected_issuer>
+            <expected_audience>clickhouse</expected_audience>
+            <username_claim>sub</username_claim>
+            <roles_claim>clickhouse:roles</roles_claim>
+        </smoke_idp>
+    </token_processors>
+    <user_directories>
+        <token>
+            <processor>smoke_idp</processor>
+        </token>
+    </user_directories>
+</clickhouse>
