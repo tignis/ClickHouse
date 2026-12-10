@@ -1,0 +1,16 @@
+# Smoke test for the fork server image. Boots the image with the smoke JWT config
+# mounted, so smoke.py can drive a bearer-token request against it.
+#   FORK_IMAGE=ghcr.io/tignis/clickhouse-server:<commit-sha> docker compose up -d
+services:
+  clickhouse:
+    image: ${FORK_IMAGE:-clickhouse-server:fork-local}
+    ports:
+      - "8123:8123"
+    volumes:
+      - ./config.d/token_processors.xml:/etc/clickhouse-server/config.d/token_processors.xml:ro
+      - ./jwks.json:/etc/clickhouse-server/config.d/jwks.json:ro
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 30

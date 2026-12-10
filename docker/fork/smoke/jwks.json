@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "use": "sig",
+      "alg": "RS256",
+      "kid": "smoke-key-1",
+      "n": "jdBKE98QeVlByHWXGnoNVANUiw1EjmC6tnq5qK9zyqA0B__xJhptrl1W9QjKa3iMxD61l15iXshNRYFfSUxENAMo7_MipXKl1pdtbTgScToBVmaI3l2FeP-AEOLlvDGsLuq6hhyrBNkBfmqyPjhDN6F34OLew8fjrLobjEXYmHh-IrJUzFCE50D4Cbfv7aUn143Hzk__sPJRiZPiWfuctC9FNK1-eOwyFyPIanF-oi37oVV-35_xNQFay9EhenKgECFILbMYpGZpbBqqPtnqu5e0hjGTk7j08DhElyWmeG8GaXe62ipF_ghnzTRGb0e5sV6oidzYK2bdEgNBYinmgQ",
+      "e": "AQAB"
+    }
+  ]
+}
