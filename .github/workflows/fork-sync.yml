@@ -1,0 +1,119 @@
+# Fork sync + release cut, one leg per tracked ref.
+#
+# The matrix is the set of refs we follow. `master` is the home line: replay the fork onto
+# upstream master and advance master / feature/jwt-auth / fork-main (what sync does today).
+# Every other entry is a glob over upstream version tags: resolve the newest tag it matches
+# and, unless that version is already cut, replay the fork onto it and publish a
+# v<version>-jwt.1 release branch (which dispatches Fork Build).
+#
+# Fail-closed per leg: a rebase conflict publishes nothing for that ref and opens a tracking
+# issue; the other legs are unaffected. Resolve the rebase locally (rerere remembers it) and
+# re-run.
+name: Fork Sync
+
+on:
+  schedule:
+    - cron: '17 6 * * 1'      # Mondays 06:17 UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: write             # push master / feature/jwt-auth / fork-main / release branches
+  issues: write               # open a tracking issue on conflict
+  actions: write              # dispatch Fork Build
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    strategy:
+      fail-fast: false        # one line's conflict must not cancel the others
+      matrix:
+        ref:
+          - master                # home sync: upstream master -> fork-main (+ feature/jwt-auth, mirror)
+          - 'v26.11.*-stable'     # newest 26.11 stable  -> v<version>-jwt.1
+          - 'v26.3.*-lts'         # newest 26.3 LTS      -> v<version>-jwt.1
+          # Add one line per upstream release line to track (e.g. 'v27.3.*-lts' for 27).
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork-main (full history)
+        uses: actions/checkout@v4
+        with:
+          ref: fork-main
+          fetch-depth: 0
+
+      - name: Mirror local branches to origin
+        run: |
+          git fetch --no-tags origin master feature/jwt-auth fork-main
+          git branch -f master           origin/master
+          git branch -f feature/jwt-auth origin/feature/jwt-auth
+          # fork-main is already the checked-out branch
+          git remote get-url upstream >/dev/null 2>&1 \
+            || git remote add upstream https://github.com/ClickHouse/ClickHouse.git
+
+      - name: Git identity
+        run: |
+          git config user.name  "fork-sync-bot"
+          git config user.email "fork-sync-bot@users.noreply.github.com"
+
+      - name: Home sync (replay onto upstream master)
+        if: matrix.ref == 'master'
+        run: ./scripts/sync-fork.sh --push
+
+      - name: Cut release (newest tag matching the glob)
+        if: matrix.ref != 'master'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pattern='${{ matrix.ref }}'
+          # Newest upstream tag matching the glob (glob -> anchored regex).
+          re="^$(printf '%s' "$pattern" | sed 's/[.]/\\./g; s/[*]/.*/g')$"
+          latest=$(git ls-remote --tags --refs upstream \
+                   | awk -F/ '{print $NF}' | grep -E "$re" | sort -V | tail -1 || true)
+          if [ -z "$latest" ]; then
+            echo "::error::no upstream tag matches '$pattern'"; exit 1
+          fi
+          version="${latest#v}"; version="${version%-stable}"; version="${version%-lts}"
+          target="v${version}-jwt.1"
+          if git ls-remote --heads origin | grep -qE "refs/heads/v${version//./\\.}-jwt\\."; then
+            echo "already cut for ${version}; nothing to do."; exit 0
+          fi
+          echo "cutting ${target} from ${latest}"
+          ./scripts/sync-fork.sh "$latest" "$target" --push
+
+      - name: Trigger Fork Build for fork-main
+        if: success() && matrix.ref == 'master'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run fork-build.yml --ref fork-main
+
+      - name: Open tracking issue on conflict/failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="Fork sync blocked: ${{ matrix.ref }}"
+          existing=$(gh issue list --state open --search "in:title $title" \
+            --json number --jq '.[0].number' 2>/dev/null || true)
+          if [ -n "$existing" ]; then
+            echo "open issue #$existing already tracks this; not creating a duplicate."
+            exit 0
+          fi
+          cat > issue-body.md <<'EOF'
+          Fork Sync could not replay the fork onto one of its tracked refs without
+          conflicts, so nothing was published for that ref (fail-closed). The failing ref
+          is in this issue's title; the other matrix legs are unaffected.
+
+          Resolve locally, then re-run Fork Sync (rerere replays your resolution next time):
+
+          ```
+          # master line:
+          ./scripts/sync-fork.sh --push
+          # a release line (base tag = newest upstream tag matching the pattern):
+          ./scripts/sync-fork.sh <upstream-tag> v<version>-jwt.1 --push
+          ```
+
+          On a conflict the script starts a rebase; fix it, `git rebase --continue`, re-run.
+          EOF
+          gh issue create --title "$title" --body-file issue-body.md
